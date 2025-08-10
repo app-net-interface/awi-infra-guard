@@ -117,8 +117,9 @@ func GetProfiles(ctx context.Context, cfg aws.Config, logger *logrus.Logger) []t
 				continue
 			}
 			profiles = append(profiles, types.Account{
-				Name: profileName,
-				ID:   convertString(req.Account),
+				Name:     profileName,
+				ID:       convertString(req.Account),
+				Provider: providerName,
 			})
 		}
 	}
@@ -126,51 +127,77 @@ func GetProfiles(ctx context.Context, cfg aws.Config, logger *logrus.Logger) []t
 }
 
 func NewClient(ctx context.Context, logger *logrus.Logger) (*Client, error) {
-	cfg, err := config.LoadDefaultConfig(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("could not get AWS config: %v", err)
-	}
-	if cfg.Region == "" {
-		reg := "us-east-1"
-		logger.Warnf("Default AWS region is not specified, falling back to %s", reg)
-		cfg.Region = reg
-	}
-	stsclient := sts.NewFromConfig(cfg)
+	// Try to load default config, but don't fail if it doesn't exist
+	defaultRegion := "us-east-1"
 	var defaultAccountID string
-	req, err := stsclient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
-	if err != nil {
-		logger.Errorf("Failed to determine Account ID for default profile: %v", err)
+	var defaultAWSClient awsClient
+
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err == nil && cfg.Region != "" {
+		defaultRegion = cfg.Region
+
+		// Try to get default account ID if default profile exists
+		stsclient := sts.NewFromConfig(cfg)
+		req, err := stsclient.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+		if err != nil {
+			logger.Warnf("Could not determine Account ID for default profile: %v", err)
+		} else {
+			defaultAccountID = convertString(req.Account)
+			// Only create default clients if we successfully got the account ID
+			defaultAWSClient = awsClient{
+				ec2Client:   ec2.NewFromConfig(cfg),
+				lbClient:    elb.NewFromConfig(cfg),
+				eksClient:   eks.NewFromConfig(cfg),
+				elbv2Client: elbv2.NewFromConfig(cfg),
+			}
+		}
 	} else {
-		defaultAccountID = convertString(req.Account)
+		logger.Warnf("No default AWS profile found or failed to load default config, will use named profiles only")
 	}
 
-	profiles := GetProfiles(ctx, cfg, logger)
+	// Get profiles - this creates a minimal config for each profile
+	profiles := GetProfiles(ctx, aws.Config{Region: defaultRegion}, logger)
 
-	client := ec2.NewFromConfig(cfg)
-	lbClient := elb.NewFromConfig(cfg)
-	eksClient := eks.NewFromConfig(cfg)
-	elbv2Client := elbv2.NewFromConfig(cfg)
+	if len(profiles) == 0 {
+		return nil, fmt.Errorf("no AWS profiles found - please configure at least one AWS profile")
+	}
 
-	allRegions, err := client.DescribeRegions(ctx, &ec2.DescribeRegionsInput{})
+	// Use the first available profile to describe regions
+	firstProfile := profiles[0]
+	profileCfg, err := config.LoadDefaultConfig(ctx,
+		config.WithRegion(defaultRegion),
+		config.WithSharedConfigProfile(firstProfile.Name))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("could not load config for profile %s: %v", firstProfile.Name, err)
 	}
-	clients, err := getAllClients(ctx, allRegions.Regions, profiles)
+
+	client := ec2.NewFromConfig(profileCfg)
+	allRegionsOutput, err := client.DescribeRegions(ctx, &ec2.DescribeRegionsInput{
+		AllRegions: aws.Bool(false), // Only get regions that don't require special opt-in
+	})
+	if err != nil {
+		return nil, fmt.Errorf("could not describe regions using profile %s: %v", firstProfile.Name, err)
+	}
+
+	// Filter for enabled regions only
+	var enabledRegions []awstypes.Region
+	for _, region := range allRegionsOutput.Regions {
+		if region.OptInStatus != nil && *region.OptInStatus != "opt-in-not-required" && *region.OptInStatus != "opted-in" {
+			continue // Skip regions that aren't enabled
+		}
+		enabledRegions = append(enabledRegions, region)
+	}
+	clients, err := getAllClients(ctx, enabledRegions, profiles)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{
-		defaultRegion:    cfg.Region,
+		defaultRegion:    defaultRegion,
 		defaultAccountID: defaultAccountID,
-		defaultAWSClient: awsClient{
-			ec2Client:   client,
-			lbClient:    lbClient,
-			eksClient:   eksClient,
-			elbv2Client: elbv2Client,
-		},
-		clients:  clients,
-		logger:   logger,
-		profiles: profiles,
+		defaultAWSClient: defaultAWSClient,
+		clients:          clients,
+		logger:           logger,
+		profiles:         profiles,
 	}, nil
 }
 
