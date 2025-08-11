@@ -36,6 +36,18 @@ import (
 
 const providerName = "GCP"
 
+// standardizeGCPStatus converts GCP peering states to standardized status values
+func standardizeGCPStatus(gcpState string) string {
+	switch strings.ToUpper(gcpState) {
+	case "ACTIVE":
+		return "active"
+	case "INACTIVE":
+		return "inactive"
+	default:
+		return strings.ToLower(gcpState)
+	}
+}
+
 type Client struct {
 	instancesClient  *compute.InstancesClient
 	subnetsClient    *compute.SubnetworksClient
@@ -251,7 +263,8 @@ func (c *Client) ListVpcConnections(ctx context.Context, input *infrapb.ListVpcC
 					ToVpcAccountId:   remoteProject,
 					FromVpcRegion:    "global",
 					ToVpcRegion:      "global",
-					Status:           *peering.State,
+					Status:           standardizeGCPStatus(*peering.State),
+					ConnectionType:   "peering",
 				}
 
 				vpcConns = append(vpcConns, vpcConn)

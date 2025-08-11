@@ -20,6 +20,7 @@ package azure
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork"
@@ -27,6 +28,20 @@ import (
 	"github.com/app-net-interface/awi-infra-guard/types"
 	"github.com/sirupsen/logrus"
 )
+
+// standardizeAzureStatus converts Azure peering states to standardized status values
+func standardizeAzureStatus(azureState string) string {
+	switch strings.ToLower(azureState) {
+	case "connected":
+		return "active"
+	case "disconnected":
+		return "inactive"
+	case "initiated":
+		return "pending"
+	default:
+		return strings.ToLower(azureState)
+	}
+}
 
 const providerName = "Azure"
 
@@ -176,7 +191,8 @@ func (c *Client) ListVpcConnections(ctx context.Context, input *infrapb.ListVpcC
 					ToVpcAccountId:   "TODO", // Need to extract from remoteVnet ID
 					FromVpcRegion:    *vnet.Location,
 					ToVpcRegion:      "TODO", // Need to get from remote VNet
-					Status:           string(*peering.Properties.PeeringState),
+					Status:           standardizeAzureStatus(string(*peering.Properties.PeeringState)),
+					ConnectionType:   "peering",
 				}
 
 				vpcConns = append(vpcConns, vpcConn)

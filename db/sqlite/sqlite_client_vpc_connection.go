@@ -83,7 +83,7 @@ func (client *sqliteClient) UpdateVpcConnectionStatus() error {
 
 	// Analyze each connection
 	for _, conn := range connections {
-		// Only process Transit Gateway connections
+		// Only process Transit Gateway connections for now
 		if conn.ConnectionType != "transit_gateway" {
 			continue
 		}
@@ -118,19 +118,15 @@ func (client *sqliteClient) UpdateVpcConnectionStatus() error {
 			}
 		}
 
-		// Update connection status based on routing
+		// Determine connection status based on routing capability
 		oldStatus := conn.Status
-		if fromVpcHasRoute && toVpcHasRoute {
-			conn.Status = "active"
-		} else if fromVpcHasRoute || toVpcHasRoute {
-			conn.Status = "partial"
-		} else {
-			conn.Status = "inactive"
-		}
+		newStatus := determineConnectionStatus(fromVpcHasRoute, toVpcHasRoute)
 
 		// Only update if status changed
-		if oldStatus != conn.Status {
-			fmt.Printf("Updating TGW connection %s status from %s to %s\n", conn.ID, oldStatus, conn.Status)
+		if oldStatus != newStatus {
+			conn.Status = newStatus
+			fmt.Printf("Updating TGW connection %s status from %s to %s (fromVPC:%t, toVPC:%t)\n",
+				conn.ID, oldStatus, newStatus, fromVpcHasRoute, toVpcHasRoute)
 			if err := client.PutVpcConnection(conn); err != nil {
 				fmt.Printf("ERROR: Failed to update connection %s: %v\n", conn.ID, err)
 				continue
@@ -139,4 +135,15 @@ func (client *sqliteClient) UpdateVpcConnectionStatus() error {
 	}
 
 	return nil
+}
+
+// determineConnectionStatus determines the connection status based on route analysis
+func determineConnectionStatus(fromVpcHasRoute, toVpcHasRoute bool) string {
+	if fromVpcHasRoute && toVpcHasRoute {
+		return "active" // Bidirectional connectivity
+	} else if fromVpcHasRoute || toVpcHasRoute {
+		return "partial" // Unidirectional connectivity
+	} else {
+		return "inactive" // No connectivity routes
+	}
 }

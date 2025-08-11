@@ -156,7 +156,8 @@ func (c *Client) ListVpcConnections(ctx context.Context, input *infrapb.ListVpcC
 
 				// In a Transit Gateway, attachments in the same route table can communicate if:
 				// 1. They are both active attachments
-				// 2. There are routes in the route table (which we've already fetched)
+				// 2. There are routes in the route table that allow communication
+				// 3. The route table is associated with the attachments
 
 				activeAttachments := make(map[string]awstypes.TransitGatewayAttachment)
 				for _, attachment := range attachments {
@@ -166,12 +167,12 @@ func (c *Client) ListVpcConnections(ctx context.Context, input *infrapb.ListVpcC
 					}
 				}
 
-				//c.logger.Debugf("Route table %s has %d active attachments",
+				//c.logger.Debugf("Route table %s has %d active attachments and %d routes",
 				//	aws.ToString(rt.TransitGatewayRouteTableId),
-				//	len(activeAttachments))
+				//	len(activeAttachments), len(routes.Routes))
 
-				// If there are routes in this table, all active attachments can potentially communicate
-				if len(routes.Routes) > 0 {
+				// Only create connections if there are routes AND multiple active attachments
+				if len(routes.Routes) > 0 && len(activeAttachments) > 1 {
 					// Create connections between all active attachments
 					for _, att1 := range activeAttachments {
 						att1ID := aws.ToString(att1.TransitGatewayAttachmentId)
@@ -190,6 +191,15 @@ func (c *Client) ListVpcConnections(ctx context.Context, input *infrapb.ListVpcC
 							}
 
 							//c.logger.Debugf("Creating TGW connection between attachments: %s and %s", att1ID, att2ID)
+
+							// Determine initial status based on attachment state
+							// If both attachments are available, connection exists but routing determines actual connectivity
+							initialStatus := "inactive" // Default to inactive, will be updated by route analysis
+							if att1.State == awstypes.TransitGatewayAttachmentStateAvailable &&
+								att2.State == awstypes.TransitGatewayAttachmentStateAvailable {
+								initialStatus = "inactive" // Attachments exist, but need route analysis for actual status
+							}
+
 							allVpcConns = append(allVpcConns, types.VPCConnection{
 								Provider:         providerName,
 								ID:               fmt.Sprintf("%s:%s:%s", tgwID, att1ID, att2ID),
@@ -202,23 +212,7 @@ func (c *Client) ListVpcConnections(ctx context.Context, input *infrapb.ListVpcC
 								ToVpcAccountId:   aws.ToString(att2.ResourceOwnerId),
 								FromVpcRegion:    regionName,
 								ToVpcRegion:      regionName,
-								Status:           "inactive",
-								ConnectionType:   "transit_gateway",
-							})
-							//c.logger.Debugf("Found valid routes between VPCs: %s and %s", aws.ToString(att1.ResourceId), aws.ToString(att2.ResourceId))
-							allVpcConns = append(allVpcConns, types.VPCConnection{
-								Provider:         providerName,
-								ID:               fmt.Sprintf("%s-%s-%s", tgwID, att1ID, att2ID),
-								Name:             fmt.Sprintf("tgw-%s-route", tgwID),
-								Account:          aws.ToString(att1.ResourceOwnerId),
-								Region:           regionName,
-								FromVpcId:        aws.ToString(att1.ResourceId),
-								ToVpcId:          aws.ToString(att2.ResourceId),
-								FromVpcAccountId: aws.ToString(att1.ResourceOwnerId),
-								ToVpcAccountId:   aws.ToString(att2.ResourceOwnerId),
-								FromVpcRegion:    regionName,
-								ToVpcRegion:      regionName,
-								Status:           "active", // If routes exist, connection is active
+								Status:           initialStatus, // Based on attachment availability
 								ConnectionType:   "transit_gateway",
 							})
 						}

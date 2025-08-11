@@ -211,6 +211,7 @@ type Client interface {
 	GetVpcConnection(string) (*types.VPCConnection, error)
 	DeleteVpcConnection(string) error
 	SyncVpcConnections() error
+	UpdateVpcConnectionStatus() error
 
 	/* End of cloud provider functions */
 

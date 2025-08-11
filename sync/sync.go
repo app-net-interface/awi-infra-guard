@@ -322,6 +322,17 @@ func (s *Syncer) ParallelSync(ctx context.Context, done chan<- struct{}) {
 		s.logger.Warn("Skipping VPC index sync: No active cloud providers were available for this cycle or vpcIndex not configured for sync.")
 	}
 
+	// Update VPC connection status based on route table analysis - must happen after route tables are synced
+	if cloudProviderCount > 0 && (s.sc.HasCloudResource("all") || s.sc.HasCloudResource("vpcconnection") || s.sc.HasCloudResource("routetable")) {
+		s.logger.Info("Starting VPC connection status analysis...")
+		statusAnalysisStartTime := time.Now()
+		if err := s.dbClient.UpdateVpcConnectionStatus(); err != nil {
+			s.logger.Errorf("Failed to update VPC connection status: %v", err)
+		} else {
+			s.logger.Infof("Finished VPC connection status analysis in %v.", time.Since(statusAnalysisStartTime))
+		}
+	}
+
 	s.logger.Infof("*****************Parallel Sync End (Total time: %v)*****************", time.Since(overallStartTime))
 }
 

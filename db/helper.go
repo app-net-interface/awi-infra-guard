@@ -99,7 +99,23 @@ func hasTransitGatewayRoute(rt *types.RouteTable, tgwID string) bool {
 	}
 	for _, route := range rt.Routes {
 		// Check if the route target contains the TGW ID
-		if route.Target == tgwID {
+		// Route targets can be in formats like: tgw-xxx, tgw-xxx:attach-yyy
+		if route.Target == tgwID || strings.HasPrefix(route.Target, tgwID+":") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSpecificCIDRRoute checks if a route table has a route to a specific CIDR through the TGW
+func hasSpecificCIDRRoute(rt *types.RouteTable, tgwID string, targetCIDR string) bool {
+	if rt == nil {
+		return false
+	}
+	for _, route := range rt.Routes {
+		// Check if this route targets the CIDR through the TGW
+		if (route.Target == tgwID || strings.HasPrefix(route.Target, tgwID+":")) &&
+			route.Destination == targetCIDR {
 			return true
 		}
 	}
