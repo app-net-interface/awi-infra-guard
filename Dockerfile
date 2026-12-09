@@ -17,18 +17,19 @@
 
 FROM golang:1.22-alpine3.18 AS builder
 
-RUN mkdir -p /root/go/src/github.com/awi-infra-guard
+RUN apk add --no-cache build-base
 
-WORKDIR /root/go/src/github.com/awi-infra-guard
+WORKDIR /src
 COPY . .
 
-RUN go build -o awi-infra-guard .
+# Limit compiler memory pressure when building the cloud SDKs.
+RUN CGO_ENABLED=1 GOMAXPROCS=2 GOGC=50 go build -mod=readonly -o /out/awi-infra-guard .
 
 # Second stage: create the runtime image
 FROM alpine:3.18.4
 
 WORKDIR /root/
-COPY --from=builder /root/go/src/github.com/awi-infra-guard/awi-infra-guard .
+COPY --from=builder /out/awi-infra-guard .
 
 # As k8s mounting makes it hard to create a file from a config map
 # within the directory with already present files, we create a symlink

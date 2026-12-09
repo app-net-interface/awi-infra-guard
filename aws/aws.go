@@ -162,6 +162,31 @@ func NewClient(ctx context.Context, logger *logrus.Logger) (*Client, error) {
 		return nil, fmt.Errorf("no AWS profiles found - please configure at least one AWS profile")
 	}
 
+	return newClient(ctx, logger, defaultRegion, defaultAccountID, defaultAWSClient, profiles)
+}
+
+func NewClientForAccount(ctx context.Context, logger *logrus.Logger, accountID, profile string) (*Client, error) {
+	if profile == "" {
+		return nil, fmt.Errorf("an AWS profile is required for a scoped account")
+	}
+	const region = "us-east-1"
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region), config.WithSharedConfigProfile(profile))
+	if err != nil {
+		return nil, err
+	}
+	identity, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return nil, err
+	}
+	if aws.ToString(identity.Account) != accountID {
+		return nil, fmt.Errorf("AWS profile did not resolve to the configured account")
+	}
+	return newClient(ctx, logger, region, "", awsClient{}, []types.Account{
+		{Name: profile, ID: accountID, Provider: providerName},
+	})
+}
+
+func newClient(ctx context.Context, logger *logrus.Logger, defaultRegion, defaultAccountID string, defaultAWSClient awsClient, profiles []types.Account) (*Client, error) {
 	// Use the first available profile to describe regions
 	firstProfile := profiles[0]
 	profileCfg, err := config.LoadDefaultConfig(ctx,

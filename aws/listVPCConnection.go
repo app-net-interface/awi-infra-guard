@@ -37,6 +37,13 @@ func (c *Client) createPeeringConnection(pc awstypes.VpcPeeringConnection, regio
 		}
 	}
 
+	status := ""
+	if pc.Status != nil {
+		status = string(pc.Status.Code)
+	}
+	if pc.RequesterVpcInfo.Region != nil {
+		region = *pc.RequesterVpcInfo.Region
+	}
 	return types.VPCConnection{
 		Provider:         providerName,
 		ID:               aws.ToString(pc.VpcPeeringConnectionId),
@@ -49,13 +56,14 @@ func (c *Client) createPeeringConnection(pc awstypes.VpcPeeringConnection, regio
 		ToVpcAccountId:   aws.ToString(pc.AccepterVpcInfo.OwnerId),
 		FromVpcRegion:    aws.ToString(pc.RequesterVpcInfo.Region),
 		ToVpcRegion:      aws.ToString(pc.AccepterVpcInfo.Region),
-		Status:           string(pc.Status.Code),
+		Status:           status,
 		ConnectionType:   "peering",
 	}
 }
 
 func (c *Client) ListVpcConnections(ctx context.Context, input *infrapb.ListVpcConnectionsRequest) ([]types.VPCConnection, error) {
 	var allVpcConns []types.VPCConnection
+	seenPeerings := make(map[string]struct{})
 
 	//c.logger.Debugf("Starting VPC connection enumeration for account %s", input.AccountId)
 	//c.logger.Debugf("Client configuration - Default Account: %s, Default Region: %s", c.defaultAccountID, c.defaultRegion)
@@ -75,23 +83,26 @@ func (c *Client) ListVpcConnections(ctx context.Context, input *infrapb.ListVpcC
 		// Get EC2 client for this region
 		client, err := c.getEC2Client(ctx, input.AccountId, regionName)
 		if err != nil {
-			c.logger.Warnf("Failed to get EC2 client for region %s: %v", regionName, err)
-			continue
+			return nil, fmt.Errorf("get EC2 client for peering inventory in %s: %w", regionName, err)
 		}
 
 		// Process VPC peering connections
 		//c.logger.Debugf("Calling DescribeVpcPeeringConnections for account %s in region %s", input.AccountId, regionName)
-		peeringConnections, err := client.DescribeVpcPeeringConnections(ctx, &ec2.DescribeVpcPeeringConnectionsInput{})
-		if err != nil {
-			c.logger.Warnf("Failed to list VPC peering connections in region %s: %v", regionName, err)
-		} else {
-			//c.logger.Debugf("Found %d VPC peering connections in region %s", len(peeringConnections.VpcPeeringConnections), regionName)
+		pager := ec2.NewDescribeVpcPeeringConnectionsPaginator(client, &ec2.DescribeVpcPeeringConnectionsInput{})
+		for pager.HasMorePages() {
+			peeringConnections, err := pager.NextPage(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("list AWS peerings in %s: %w", regionName, err)
+			}
 			for _, pc := range peeringConnections.VpcPeeringConnections {
-				//c.logger.Debugf("Processing VPC peering connection: ID=%s, RequesterVPC=%s, AccepterVPC=%s, Status=%s",
-				//aws.ToString(pc.VpcPeeringConnectionId),
-				//aws.ToString(pc.RequesterVpcInfo.VpcId),
-				//aws.ToString(pc.AccepterVpcInfo.VpcId),
-				//string(pc.Status.Code))
+				id := aws.ToString(pc.VpcPeeringConnectionId)
+				if id == "" || pc.RequesterVpcInfo == nil || pc.AccepterVpcInfo == nil {
+					continue
+				}
+				if _, duplicate := seenPeerings[id]; duplicate {
+					continue
+				}
+				seenPeerings[id] = struct{}{}
 				allVpcConns = append(allVpcConns, c.createPeeringConnection(pc, regionName))
 			}
 		}

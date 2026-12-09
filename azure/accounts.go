@@ -26,6 +26,9 @@ import (
 
 // ListAccounts returns a slice of types.Account, each representing an Azure subscription
 func (c *Client) ListAccounts() []types.Account {
+	if c.subscriptionID != "" {
+		return []types.Account{{ID: c.subscriptionID, Provider: c.GetName()}}
+	}
 	client, err := armsubscriptions.NewClient(c.cred, nil)
 	if err != nil {
 		c.logger.Errorf("failed to create subscriptions client: %v", err)

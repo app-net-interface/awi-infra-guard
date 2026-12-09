@@ -930,7 +930,7 @@ func (v *VPCConnection) DbId() string {
 }
 
 func (v *VPCConnection) SetSyncTime(t string) {
-	// empty since VPC Connections don't need sync time
+	v.LastSyncTime = t
 }
 
 type VpcInternalGraph struct {

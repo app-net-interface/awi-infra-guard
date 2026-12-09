@@ -232,11 +232,17 @@ func NewRealProviderStrategy(logger *logrus.Logger, providerConfigs []config.Pro
 
 		providerNameKey := strings.ToLower(pc.Name) // Use a consistent key for the map
 
-		switch pc.Name {
+		switch providerNameKey {
 		case "aws":
 			// Assuming aws.NewClient takes config.Provider and logger
 			// and returns *aws.Client, error
-			awsC, clientErr := aws.NewClient(ctx, p.logger) // Use p.logger
+			var awsC *aws.Client
+			var clientErr error
+			if pc.AccountID != "" {
+				awsC, clientErr = aws.NewClientForAccount(ctx, p.logger, pc.AccountID, pc.Profile)
+			} else {
+				awsC, clientErr = aws.NewClient(ctx, p.logger)
+			}
 			if clientErr == nil {
 				cp = awsC
 				specificClient = awsC
@@ -245,7 +251,13 @@ func NewRealProviderStrategy(logger *logrus.Logger, providerConfigs []config.Pro
 		case "azure":
 			// Assuming azure.NewClient takes config.Provider and logger
 			// and returns *azure.Client, error
-			azureC, clientErr := azure.NewClient(ctx, p.logger) // Use p.logger
+			var azureC *azure.Client
+			var clientErr error
+			if pc.AccountID != "" {
+				azureC, clientErr = azure.NewClientForSubscription(ctx, p.logger, pc.AccountID)
+			} else {
+				azureC, clientErr = azure.NewClient(ctx, p.logger)
+			}
 			if clientErr == nil {
 				cp = azureC
 				specificClient = azureC
@@ -254,7 +266,13 @@ func NewRealProviderStrategy(logger *logrus.Logger, providerConfigs []config.Pro
 		case "gcp":
 			// Assuming gcp.NewClient takes config.Provider and logger
 			// and returns *gcp.Client, error
-			gcpC, clientErr := gcp.NewClient(ctx, p.logger) // Use p.logger
+			var gcpC *gcp.Client
+			var clientErr error
+			if pc.AccountID != "" {
+				gcpC, clientErr = gcp.NewClientForProject(ctx, p.logger, pc.AccountID)
+			} else {
+				gcpC, clientErr = gcp.NewClient(ctx, p.logger)
+			}
 			if clientErr == nil {
 				cp = gcpC
 				specificClient = gcpC

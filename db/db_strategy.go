@@ -102,12 +102,34 @@ func (p *providerWithDB) ListVpcConnections(ctx context.Context, input *infrapb.
 		return nil, fmt.Errorf("failed to list VPC connections from db: %v", err)
 	}
 
-	// Convert pointer slice to value slice
-	result := make([]types.VPCConnection, len(connections))
-	for i, conn := range connections {
-		result[i] = *conn
+	result := make([]types.VPCConnection, 0, len(connections))
+	for _, conn := range connections {
+		if !strings.EqualFold(conn.Provider, p.GetName()) || !connectionMatchesScope(conn, input) {
+			continue
+		}
+		result = append(result, *conn)
 	}
 	return result, nil
+}
+
+func connectionMatchesScope(conn *types.VPCConnection, input *infrapb.ListVpcConnectionsRequest) bool {
+	account, region := input.GetAccountId(), input.GetRegion()
+	matchesEndpoint := func(id, owner, location string) bool {
+		if account != "" && !strings.EqualFold(account, owner) {
+			return false
+		}
+		if region != "" && region != "all" && !strings.EqualFold(region, location) && location != "global" {
+			return false
+		}
+		for _, requested := range input.GetVpcIds() {
+			if strings.EqualFold(requested, id) {
+				return true
+			}
+		}
+		return len(input.GetVpcIds()) == 0
+	}
+	return matchesEndpoint(conn.FromVpcId, conn.FromVpcAccountId, conn.FromVpcRegion) ||
+		matchesEndpoint(conn.ToVpcId, conn.ToVpcAccountId, conn.ToVpcRegion)
 }
 
 func (p *providerWithDB) ListAccounts() []types.Account {
@@ -168,6 +190,15 @@ func (p *providerWithDB) GetVPCIndex(ctx context.Context, params *infrapb.GetVPC
 	if err != nil {
 		fmt.Printf("Error getting VPC index: %v", err)
 		return nil, err
+	}
+	if dbVPCIndex != nil {
+		account, region := params.GetAccountId(), params.GetRegion()
+		if account != "" && !strings.EqualFold(account, dbVPCIndex.AccountId) {
+			return nil, nil
+		}
+		if region != "" && region != "all" && !strings.EqualFold(region, dbVPCIndex.Region) {
+			return nil, nil
+		}
 	}
 	return dbVPCIndex, nil
 }

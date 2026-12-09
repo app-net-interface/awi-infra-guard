@@ -22,8 +22,10 @@ import (
 )
 
 type Provider struct {
-	Name string `mapstructure:"name"`
-	Type string `mapstructure:"type"`
+	Name      string `mapstructure:"name"`
+	Type      string `mapstructure:"type"`
+	AccountID string `mapstructure:"accountId"`
+	Profile   string `mapstructure:"profile"`
 }
 
 type Resources struct {
@@ -39,6 +41,7 @@ type SyncConfig struct {
 }
 
 type Config struct {
+	VPCIndexOnly        bool       `mapstructure:"vpcIndexOnly"`
 	Port                string     `mapstructure:"port"`
 	Hostname            string     `mapstructure:"hostname"`
 	UseLocalDB          bool       `mapstructure:"useLocalDB"`

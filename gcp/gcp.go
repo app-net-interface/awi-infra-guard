@@ -20,6 +20,8 @@ package gcp
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 
 	compute "cloud.google.com/go/compute/apiv1"
@@ -63,6 +65,14 @@ func NewClient(ctx context.Context, logger *logrus.Logger) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newClient(ctx, logger, projectIDs)
+}
+
+func NewClientForProject(ctx context.Context, logger *logrus.Logger, project string) (*Client, error) {
+	return newClient(ctx, logger, []string{project})
+}
+
+func newClient(ctx context.Context, logger *logrus.Logger, projectIDs []string) (*Client, error) {
 	instancesClient, err := compute.NewInstancesRESTClient(ctx)
 	if err != nil {
 		return nil, err
@@ -208,69 +218,87 @@ func (c *Client) GetInstanceConnectivityGraph(ctx context.Context, params *infra
 	return nil, nil, fmt.Errorf("GetInstanceConnectivityGraph not implemented for GCP provider")
 }
 
-// ListVpcConnections implements provider.CloudProvider interface
+// ListVpcConnections lists the peering records owned by the selected GCP project.
 func (c *Client) ListVpcConnections(ctx context.Context, input *infrapb.ListVpcConnectionsRequest) ([]types.VPCConnection, error) {
-	vpcConns := []types.VPCConnection{}
-
-	if c.networksClient == nil {
-		return nil, fmt.Errorf("networks client not initialized")
-	}
-
-	// List VPC Network Peering connections across all projects
-	for projectID := range c.projectIDs {
-		req := &computepb.ListNetworksRequest{
-			Project: projectID,
+	account := input.GetAccountId()
+	if account != "" {
+		if err := c.checkProject(account); err != nil {
+			return nil, err
 		}
+	}
+	var connections []types.VPCConnection
+	for project := range c.projectIDs {
+		if account != "" && account != project {
+			continue
+		}
+		networks, err := c.listPeeringNetworks(ctx, project)
+		if err != nil {
+			return nil, err
+		}
+		connections = append(connections, gcpVpcPeerings(project, networks)...)
+	}
+	return connections, nil
+}
 
-		it := c.networksClient.List(ctx, req)
-		for {
-			vpc, err := it.Next()
-			if err == iterator.Done {
-				break
-			}
-			if err != nil {
-				return nil, fmt.Errorf("failed to list VPC networks: %v", err)
-			}
+func (c *Client) listPeeringNetworks(ctx context.Context, project string) ([]*computepb.Network, error) {
+	var networks []*computepb.Network
+	it := c.networksClient.List(ctx, &computepb.ListNetworksRequest{Project: project})
+	for {
+		network, err := it.Next()
+		if err == iterator.Done {
+			return networks, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list GCP networks for peerings: %w", err)
+		}
+		networks = append(networks, network)
+	}
+}
 
-			if vpc.Peerings == nil {
+func peeringNetworkScope(reference string) (project, name string) {
+	address, err := url.Parse(reference)
+	if err != nil {
+		return "", ""
+	}
+	parts := strings.Split(strings.TrimPrefix(strings.TrimPrefix(address.Path, "/"), "compute/v1/"), "/")
+	if len(parts) != 5 || parts[0] != "projects" || parts[2] != "global" || parts[3] != "networks" {
+		return "", ""
+	}
+	return parts[1], parts[4]
+}
+
+func gcpVpcPeerings(project string, networks []*computepb.Network) []types.VPCConnection {
+	ids := make(map[string]string, len(networks))
+	for _, network := range networks {
+		if network.GetName() != "" && network.GetId() != 0 {
+			ids[network.GetName()] = strconv.FormatUint(network.GetId(), 10)
+		}
+	}
+	var connections []types.VPCConnection
+	for _, network := range networks {
+		from := ids[network.GetName()]
+		if from == "" {
+			continue
+		}
+		for _, peering := range network.GetPeerings() {
+			remoteProject, remoteName := peeringNetworkScope(peering.GetNetwork())
+			name := peering.GetName()
+			if remoteProject == "" || remoteName == "" || name == "" {
 				continue
 			}
-
-			for _, peering := range vpc.Peerings {
-				if peering.Network == nil {
-					continue
-				}
-
-				// Extract project and network from the peering network name
-				// Format: projects/PROJECT_ID/global/networks/NETWORK_NAME
-				network := *peering.Network
-				parts := strings.Split(network, "/")
-				if len(parts) != 6 {
-					continue
-				}
-				remoteProject := parts[1]
-				remoteNetwork := parts[4]
-
-				vpcConn := types.VPCConnection{
-					Provider:         providerName,
-					ID:               *peering.Name,
-					Name:             *peering.Name,
-					Account:          projectID, // Using local project as primary
-					Region:           "global",  // VPC peering is global in GCP
-					FromVpcId:        *vpc.Name,
-					ToVpcId:          remoteNetwork,
-					FromVpcAccountId: projectID,
-					ToVpcAccountId:   remoteProject,
-					FromVpcRegion:    "global",
-					ToVpcRegion:      "global",
-					Status:           standardizeGCPStatus(*peering.State),
-					ConnectionType:   "peering",
-				}
-
-				vpcConns = append(vpcConns, vpcConn)
+			to := remoteName
+			if remoteProject == project && ids[remoteName] != "" {
+				to = ids[remoteName]
 			}
+			connections = append(connections, types.VPCConnection{
+				Provider: providerName, Account: project, Region: "global",
+				ID:   fmt.Sprintf("projects/%s/global/networks/%s/peerings/%s", project, network.GetName(), name),
+				Name: name, FromVpcId: from, ToVpcId: to,
+				FromVpcAccountId: project, ToVpcAccountId: remoteProject,
+				FromVpcRegion: "global", ToVpcRegion: "global",
+				Status: standardizeGCPStatus(peering.GetState()), ConnectionType: "peering",
+			})
 		}
 	}
-
-	return vpcConns, nil
+	return connections
 }

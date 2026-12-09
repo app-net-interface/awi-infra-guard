@@ -46,9 +46,18 @@ func standardizeAzureStatus(azureState string) string {
 const providerName = "Azure"
 
 type Client struct {
-	cred       *azidentity.DefaultAzureCredential
-	logger     *logrus.Logger
-	vnetClient **armnetwork.VirtualNetworksClient
+	cred           *azidentity.DefaultAzureCredential
+	subscriptionID string
+	logger         *logrus.Logger
+}
+
+func NewClientForSubscription(ctx context.Context, logger *logrus.Logger, subscriptionID string) (*Client, error) {
+	client, err := NewClient(ctx, logger)
+	if err != nil {
+		return nil, err
+	}
+	client.subscriptionID = subscriptionID
+	return client, nil
 }
 
 // NewClient initializes a new Azure client with all necessary clients for compute, network, and subscriptions.
@@ -150,55 +159,92 @@ func (c *Client) GetInstanceConnectivityGraph(ctx context.Context, params *infra
 	return nil, nil, fmt.Errorf("GetInstanceConnectivityGraph not implemented for Azure provider")
 }
 
-// ListVpcConnections implements provider.CloudProvider interface
+// ListVpcConnections lists the peering records owned by the selected Azure subscription.
 func (c *Client) ListVpcConnections(ctx context.Context, input *infrapb.ListVpcConnectionsRequest) ([]types.VPCConnection, error) {
-	vpcConns := []types.VPCConnection{}
-
-	if c.vnetClient == nil {
-		return nil, fmt.Errorf("vnet client not initialized")
-	}
-
-	// List all VNets
-	pager := (*c.vnetClient).NewListAllPager(nil)
-	for pager.More() {
-		nextResult, err := pager.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to list VNets: %v", err)
+	var connections []types.VPCConnection
+	account := input.GetAccountId()
+	for _, subscription := range c.ListAccounts() {
+		if subscription.ID == "" || (account != "" && !strings.EqualFold(account, subscription.ID)) {
+			continue
 		}
+		vnets, err := c.listPeeringVNets(ctx, subscription.ID)
+		if err != nil {
+			return nil, err
+		}
+		connections = append(connections, azureVpcPeerings(subscription.ID, vnets)...)
+	}
+	return connections, nil
+}
 
-		for _, vnet := range nextResult.Value {
-			if vnet.Properties == nil || vnet.Properties.VirtualNetworkPeerings == nil {
+func (c *Client) listPeeringVNets(ctx context.Context, subscriptionID string) ([]*armnetwork.VirtualNetwork, error) {
+	client, err := armnetwork.NewVirtualNetworksClient(subscriptionID, c.cred, nil)
+	if err != nil {
+		return nil, err
+	}
+	var vnets []*armnetwork.VirtualNetwork
+	pager := client.NewListAllPager(nil)
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list Azure VNets for peerings: %w", err)
+		}
+		vnets = append(vnets, page.Value...)
+	}
+	return vnets, nil
+}
+
+func peeringSubscription(resourceID string) string {
+	parts := strings.SplitN(strings.TrimPrefix(resourceID, "/"), "/", 3)
+	if len(parts) == 3 && strings.EqualFold(parts[0], "subscriptions") {
+		return parts[1]
+	}
+	return ""
+}
+
+func azureVpcPeerings(subscription string, vnets []*armnetwork.VirtualNetwork) []types.VPCConnection {
+	byID := make(map[string]*armnetwork.VirtualNetwork, len(vnets))
+	for _, vnet := range vnets {
+		if vnet != nil && vnet.ID != nil && strings.EqualFold(peeringSubscription(*vnet.ID), subscription) {
+			byID[strings.ToLower(*vnet.ID)] = vnet
+		}
+	}
+	var connections []types.VPCConnection
+	for _, vnet := range byID {
+		if vnet.Properties == nil || vnet.Location == nil {
+			continue
+		}
+		for _, peering := range vnet.Properties.VirtualNetworkPeerings {
+			if peering == nil || peering.ID == nil || peering.Name == nil || peering.Properties == nil {
 				continue
 			}
-
-			// Each VNet can have multiple peering connections
-			for _, peering := range vnet.Properties.VirtualNetworkPeerings {
-				if peering.Properties == nil || peering.Properties.RemoteVirtualNetwork == nil {
-					continue
-				}
-
-				vpcConn := types.VPCConnection{
-					Provider: providerName,
-					ID:       *peering.ID,
-					Name:     *peering.Name,
-					// We'll get subscription ID from the resource ID
-					Account:   "TODO", // Need to extract subscription from resource ID
-					Region:    *vnet.Location,
-					FromVpcId: *vnet.ID,
-					ToVpcId:   *peering.Properties.RemoteVirtualNetwork.ID,
-					// Need to parse subscription IDs from resource IDs
-					FromVpcAccountId: "TODO", // Need to extract from vnet.ID
-					ToVpcAccountId:   "TODO", // Need to extract from remoteVnet ID
-					FromVpcRegion:    *vnet.Location,
-					ToVpcRegion:      "TODO", // Need to get from remote VNet
-					Status:           standardizeAzureStatus(string(*peering.Properties.PeeringState)),
-					ConnectionType:   "peering",
-				}
-
-				vpcConns = append(vpcConns, vpcConn)
+			props := peering.Properties
+			if props.RemoteVirtualNetwork == nil || props.RemoteVirtualNetwork.ID == nil {
+				continue
 			}
+			remoteID := *props.RemoteVirtualNetwork.ID
+			remoteSubscription := peeringSubscription(remoteID)
+			if remoteSubscription == "" {
+				continue
+			}
+			remoteRegion := ""
+			if remote := byID[strings.ToLower(remoteID)]; remote != nil {
+				remoteID = *remote.ID
+				if remote.Location != nil {
+					remoteRegion = *remote.Location
+				}
+			}
+			state := ""
+			if props.PeeringState != nil {
+				state = standardizeAzureStatus(string(*props.PeeringState))
+			}
+			connections = append(connections, types.VPCConnection{
+				Provider: providerName, Account: subscription, Region: *vnet.Location,
+				ID: *peering.ID, Name: *peering.Name, FromVpcId: *vnet.ID, ToVpcId: remoteID,
+				FromVpcAccountId: subscription, ToVpcAccountId: remoteSubscription,
+				FromVpcRegion: *vnet.Location, ToVpcRegion: remoteRegion,
+				Status: state, ConnectionType: "peering",
+			})
 		}
 	}
-
-	return vpcConns, nil
+	return connections
 }

@@ -500,6 +500,11 @@ func typesVPNConcentratorsToGrpc(in []types.VPNConcentrator) []*infrapb.VPNConce
 func typesVPCIndexToGrpc(in types.VPCIndex) *infrapb.VPCIndex {
 	return &infrapb.VPCIndex{
 		VpcId:               in.VpcId,
+		Provider:            in.Provider,
+		AccountId:           in.AccountId,
+		Region:              in.Region,
+		LastSyncTime:        in.LastSyncTime,
+		ClusterIds:          in.ClusterIds,
 		InstanceIds:         in.InstanceIds,
 		SubnetIds:           in.SubnetIds,
 		AclIds:              in.AclIds,
@@ -706,6 +711,7 @@ func typesVpcConnectionsToGrpc(in []*types.VPCConnection) []*infrapb.VpcConnecti
 			Vpc_2AccountId: conn.ToVpcAccountId,
 			Vpc_2Region:    conn.ToVpcRegion,
 			Status:         conn.Status,
+			LastSyncTime:   conn.LastSyncTime,
 		}
 
 		// Set connection type

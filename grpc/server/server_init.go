@@ -25,11 +25,14 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
@@ -168,6 +171,17 @@ func Run() {
 	c := parseConfig(logger)
 	fmt.Printf("Provider Config: %+v\n", c.Providers)
 
+	if c.VPCIndexOnly {
+		if c.Hostname != "127.0.0.1" || !c.UseLocalDB || !c.SyncConfig.Enabled || c.KubernetesSupported {
+			logger.Fatal("VPC index mode requires loopback, an enabled cloud sync database, and no Kubernetes service")
+		}
+		for _, configured := range c.Providers {
+			if configured.AccountID == "" {
+				logger.Fatal("VPC index mode requires an explicit account for each provider")
+			}
+		}
+	}
+
 	providerStrategy, err := provider.NewRealProviderStrategy(logger, c.Providers, c.KubernetesSupported)
 
 	if err != nil {
@@ -208,20 +222,18 @@ func Run() {
 	if err != nil {
 		logger.Fatalf("failed to listen: %v", err)
 	}
-	grpcServer := grpc.NewServer(
-		grpc.UnaryInterceptor(s.unaryServerInterceptor),
-	)
-	// Register reflection service on gRPC server.
-	reflection.Register(grpcServer)
-
-	infrapb.RegisterCloudProviderServiceServer(grpcServer, s)
-	infrapb.RegisterAccessControlServiceServer(grpcServer, s)
-	infrapb.RegisterKubernetesServiceServer(grpcServer, s)
-
-	logger.Infof("server listening at %v", lis.Addr())
-	if err := grpcServer.Serve(lis); err != nil {
-		logger.Fatalf("failed to serve: %v", err)
+	interceptor := s.unaryServerInterceptor
+	if c.VPCIndexOnly {
+		interceptor = scopedInventoryInterceptor(c.Providers, c.SyncConfig.HasCloudResource("vpcconnection") || c.SyncConfig.HasCloudResource("all"))
 	}
+	grpcServer := grpc.NewServer(grpc.UnaryInterceptor(interceptor))
+	infrapb.RegisterCloudProviderServiceServer(grpcServer, s)
+	if !c.VPCIndexOnly {
+		reflection.Register(grpcServer)
+		infrapb.RegisterAccessControlServiceServer(grpcServer, s)
+		infrapb.RegisterKubernetesServiceServer(grpcServer, s)
+	}
+
 	if c.KubernetesSupported {
 		go s.refreshClusters(ctx, time.Second*60)
 	}
@@ -231,27 +243,48 @@ func Run() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
-		logger.Info("Application started. Press Ctrl+C to exit.")
+		logger.Infof("server listening at %v", lis.Addr())
+		if err := grpcServer.Serve(lis); err != nil {
+			logger.Fatalf("failed to serve: %v", err)
+		}
 	}()
+
+	logger.Info("Application started. Press Ctrl+C to exit.")
 
 	<-stop // Wait for interrupt signal
 
 	logger.Info("Shutting down server...")
-
-	// Stop the provider strategy's periodic reconciler
-	//if providerStrategy != nil {
-	//	logger.Info("Stopping provider strategy reconciler...")
-	//	providerStrategy.StopPeriodicReconciliation() // Call the new stop method
-	//}
-
-	// Stop the gRPC server gracefully (example)
-	// if grpcServer != nil {
-	// 	logger.Info("Stopping gRPC server...")
-	// 	grpcServer.GracefulStop()
-	// }
-
-	// If syncer was started with a cancellable context, cancel it.
-	// cancelMainCtx() // Already handled by defer if Run function exits
-
+	grpcServer.GracefulStop()
 	logger.Info("Server gracefully stopped.")
+}
+
+func scopedInventoryInterceptor(providers []config.Provider, allowConnections bool) grpc.UnaryServerInterceptor {
+	scopes := make(map[string]string, len(providers))
+	for _, configured := range providers {
+		scopes[strings.ToLower(configured.Name)] = configured.AccountID
+	}
+	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		switch info.FullMethod {
+		case infrapb.CloudProviderService_GetVPCIndex_FullMethodName:
+			index := req.(*infrapb.GetVPCIndexRequest)
+			account := scopes[strings.ToLower(index.GetProvider())]
+			if account == "" || !strings.EqualFold(index.GetAccountId(), account) {
+				return nil, status.Error(codes.PermissionDenied, "account is outside the configured inventory scope")
+			}
+		case infrapb.CloudProviderService_ListVpcConnections_FullMethodName:
+			if !allowConnections {
+				return nil, status.Error(codes.Unimplemented, "connection inventory is unavailable")
+			}
+			connections := req.(*infrapb.ListVpcConnectionsRequest)
+			account := scopes[strings.ToLower(connections.GetProvider())]
+			requested := connections.GetAccountId()
+			if account == "" || (requested != "" && !strings.EqualFold(requested, account)) || connections.GetCreds() != nil {
+				return nil, status.Error(codes.PermissionDenied, "request is outside the configured inventory scope")
+			}
+			connections.AccountId = account
+		default:
+			return nil, status.Error(codes.Unimplemented, "only configured inventory reads are available")
+		}
+		return handler(ctx, req)
+	}
 }
